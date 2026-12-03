@@ -1,0 +1,9 @@
+# Dedicated world: never point this at an existing survival world.
+world-name: mathworld_classroom
+# Initial build is batched; the world is reserved exclusively for MathWorld.
+max-team-size: 4
+request-seconds: 30
+idle-seconds: 300
+dart-target: 61
+dart-turn-seconds: 30
+# Rewards are provisional achievement points only. No survival items are issued.

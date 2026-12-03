@@ -1,0 +1,10 @@
+name: MathWorld
+version: 0.1.0
+main: org.pawling.mathworld.MathWorld
+api-version: '1.21'
+description: Protected classroom mathematics challenges
+commands:
+  math:
+    description: MathWorld challenges and lobby controls
+    usage: /math
+    aliases: [mathworld]
