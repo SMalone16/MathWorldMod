@@ -35,7 +35,7 @@ final class InventoryVault {
         y.set("health",p.getHealth());y.set("level",p.getLevel());y.set("exp",p.getExp());y.set("total-exp",p.getTotalExperience());
         y.set("effects",new ArrayList<>(p.getActivePotionEffects()));y.set("slot",p.getInventory().getHeldItemSlot());
         write(y,file(p));
-        p.getInventory().clear();p.setItemOnCursor(null);p.setGameMode(GameMode.SURVIVAL);
+        p.getInventory().setContents(new ItemStack[p.getInventory().getContents().length]);p.setItemOnCursor(null);p.setGameMode(GameMode.SURVIVAL);
         p.setFlying(false);p.setAllowFlight(false);
         for(PotionEffect e:p.getActivePotionEffects())p.removePotionEffect(e.getType());
         p.setFoodLevel(20);p.setSaturation(0);p.setExhaustion(0);p.setLevel(0);p.setExp(0);p.setTotalExperience(0);
@@ -55,7 +55,7 @@ final class InventoryVault {
         if(list==null||list.size()!=p.getInventory().getContents().length)throw new IOException("Snapshot inventory invalid");
         ItemStack[] items=new ItemStack[list.size()];
         for(int i=0;i<items.length;i++){Object o=list.get(i);if(o!=null&&!(o instanceof ItemStack))throw new IOException("Invalid item");items[i]=(ItemStack)o;}
-        p.closeInventory();p.setItemOnCursor(null);p.getInventory().clear();p.getInventory().setContents(items);
+        p.closeInventory();p.setItemOnCursor(null);p.getInventory().setContents(new ItemStack[p.getInventory().getContents().length]);p.getInventory().setContents(items);
         p.getInventory().setHeldItemSlot(y.getInt("slot"));
         p.setGameMode(GameMode.valueOf(y.getString("mode","SURVIVAL")));
         p.setAllowFlight(y.getBoolean("flight"));p.setFlying(y.getBoolean("flying")&&p.getAllowFlight());

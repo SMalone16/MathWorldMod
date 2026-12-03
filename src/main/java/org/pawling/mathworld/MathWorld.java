@@ -96,12 +96,12 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
                 set(x,Y,z,Material.OAK_PLANKS);set(x,Y+4,z,Material.OAK_PLANKS);
                 if(x==7||x==15||Math.abs(z)==4)for(int y=1;y<=3;y++)set(x,Y+y,z,Material.OAK_PLANKS);
             }
-            set(11,Y+1,4,Material.AIR);set(11,Y+2,4,Material.AIR);button(12,Y+2,4);sign(11,Y+3,5,"Supply shed","/math supplies",BlockFace.SOUTH);
+            set(11,Y+1,4,Material.AIR);set(11,Y+2,4,Material.AIR);button(12,Y+2,5);sign(11,Y+3,5,"Supply shed","/math supplies",BlockFace.SOUTH);
             for(Plot a:plots){resetTerrain(a);sign(a.x-2,Y+2,a.z+16,a.kind.name(),"Plot "+a.id,BlockFace.SOUTH);}
             ready=true;getLogger().info("MathWorld hub ready (8 plots).");
         },1,1);
     }
-    private void button(int x,int y,int z){set(x,y,z,Material.STONE_BUTTON);var b=world.getBlockAt(x,y,z);if(b.getBlockData() instanceof Directional d){d.setFacing(BlockFace.SOUTH);b.setBlockData(d,false);}}
+    private void button(int x,int y,int z){set(x,y,z,Material.STONE_BUTTON);var b=world.getBlockAt(x,y,z);if(b.getBlockData() instanceof org.bukkit.block.data.type.Switch d){d.setAttachedFace(org.bukkit.block.data.FaceAttachable.AttachedFace.WALL);d.setFacing(BlockFace.SOUTH);b.setBlockData(d,false);}}
     private void sign(int x,int y,int z,String first,String second,BlockFace facing){
         // Standing sign with its own support; labels stay visible to legacy clients.
         set(x,y-1,z,Material.STONE_BRICKS);set(x,y,z,Material.OAK_SIGN);
@@ -149,7 +149,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     private Block block(Rules.Cell c){return world.getBlockAt(c.x(),c.y(),c.z());}
     private void msg(Player p,String s){p.sendMessage("§a[MathWorld] §f"+s);}
     private void team(Plot a,String s){for(UUID id:a.members){Player p=Bukkit.getPlayer(id);if(p!=null)msg(p,s);}}
-    private void teleport(Player p,Location l){transit.add(p.getUniqueId());try{p.teleport(l);}finally{transit.remove(p.getUniqueId());}}
+    private boolean teleport(Player p,Location l){transit.add(p.getUniqueId());try{return p.teleport(l);}finally{transit.remove(p.getUniqueId());}}
     private void enter(Player p){
         if(!ready){msg(p,"The hub is still building.");return;}
         if(active.contains(p.getUniqueId())){msg(p,"Already in MathWorld. /math exit to return.");return;}
@@ -161,8 +161,8 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     private void exit(Player p){
         UUID id=p.getUniqueId();leavePlot(p);
         if(!vault.has(p)){active.remove(id);return;}
-        try{Location back=vault.returnLocation(p);teleport(p,back);
-            if(inWorld(p.getLocation()))throw new IOException("Return teleport refused");
+        try{Location back=vault.returnLocation(p);boolean returned=teleport(p,back);
+            if(!returned||inWorld(p.getLocation()))throw new IOException("Return teleport refused");
             vault.restore(p);active.remove(id);msg(p,"Survival inventory restored. Points: "+points(id));
         }catch(Exception e){getLogger().severe("Recovery required for "+id+": "+e);p.kickPlayer("MathWorld inventory recovery required. Rejoin with MathWorld enabled.");}
     }
@@ -184,7 +184,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     }
     private void ring(Player p,Plot a){
         if(!active.contains(p.getUniqueId())||membership.containsKey(p.getUniqueId()))return;
-        if(a.host==null){teleport(p,a.inside());startPlot(p,a);return;}
+        if(a.host==null){if(teleport(p,a.inside()))startPlot(p,a);return;}
         if(a.finished||(a.kind==Kind.SURVIVAL&&a.started)||(a.kind==Kind.DARTS&&a.started)){msg(p,"This round is already underway.");return;}
         long now=System.currentTimeMillis();Request old=a.requests.get(p.getUniqueId());
         if(old!=null&&old.expires()>now){msg(p,"Request already pending.");return;}
@@ -250,7 +250,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         Material m=b.getType();boolean allowed=SUPPLIES.contains(m);
         if(a!=null&&a.kind==Kind.SURVIVAL)allowed=List.of(Material.OAK_PLANKS,Material.OAK_LOG,Material.COBBLESTONE,Material.CRAFTING_TABLE,Material.FURNACE,Material.OAK_DOOR).contains(m);
         // Doors are two-block structures with separate restoration bookkeeping.
-        if(a==null||!a.started||!a.editable(b)||!allowed||e instanceof BlockMultiPlaceEvent&&m!=Material.OAK_DOOR){e.setCancelled(true);return;}
+        if(a==null||a.finished||!a.started||!a.editable(b)||!allowed||e instanceof BlockMultiPlaceEvent&&m!=Material.OAK_DOOR){e.setCancelled(true);return;}
         if(e instanceof BlockMultiPlaceEvent multi){
             for(var state:multi.getReplacedBlockStates())if(!a.editable(state.getBlock())){e.setCancelled(true);return;}
             for(var state:multi.getReplacedBlockStates()){a.changes.putIfAbsent(cell(state.getBlock()),state.getType());a.built.add(cell(state.getBlock()));}
@@ -259,7 +259,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void breakBlock(BlockBreakEvent e){
         Block b=e.getBlock();if(!inWorld(b.getLocation()))return;Plot a=membership.get(e.getPlayer().getUniqueId());
-        if(a==null||!a.started||!a.editable(b)||(!a.built.contains(cell(b))&&a.kind!=Kind.SURVIVAL)){e.setCancelled(true);return;}
+        if(a==null||a.finished||!a.started||!a.editable(b)||(!a.built.contains(cell(b))&&a.kind!=Kind.SURVIVAL)){e.setCancelled(true);return;}
         if(b.getBlockData() instanceof Door){e.setCancelled(true);msg(e.getPlayer(),"Doors cannot be removed in this prototype; retry if needed.");return;}
         a.changes.putIfAbsent(cell(b),b.getType());a.built.remove(cell(b));e.setDropItems(false);e.setExpToDrop(0);
         for(ItemStack item:b.getDrops(e.getPlayer().getInventory().getItemInMainHand(),e.getPlayer()))e.getPlayer().getInventory().addItem(item);
@@ -269,7 +269,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         Player p=e.getPlayer();if(!inWorld(p.getLocation())||e.getHand()!=EquipmentSlot.HAND||e.getAction()!=Action.RIGHT_CLICK_BLOCK)return;
         Block b=e.getClickedBlock();if(b==null)return;
         for(Plot a:plots)if(b.getX()==a.x+2&&b.getY()==Y+2&&b.getZ()==a.z+17){e.setCancelled(true);ring(p,a);return;}
-        if(b.getX()==12&&b.getY()==Y+2&&b.getZ()==4){e.setCancelled(true);supplies(p);return;}
+        if(b.getX()==12&&b.getY()==Y+2&&b.getZ()==5){e.setCancelled(true);supplies(p);return;}
         Plot a=membership.get(p.getUniqueId());
         if(a!=null&&a.kind==Kind.SURVIVAL&&a.started&&a.editable(b)&&(b.getType()==Material.CRAFTING_TABLE||b.getType()==Material.OAK_DOOR))return;
         if(b.getType().isInteractable()){e.setCancelled(true);}
@@ -290,6 +290,15 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         else if(e.getClick()==ClickType.DROP||e.getClick()==ClickType.CONTROL_DROP||e.getClick()==ClickType.CREATIVE)e.setCancelled(true);
     }
     @EventHandler public void drag(InventoryDragEvent e){if(e.getView().getTitle().equals("MathWorld Supplies"))e.setCancelled(true);}
+    @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void craft(CraftItemEvent e){
+        if(!(e.getWhoClicked() instanceof Player p)||!active.contains(p.getUniqueId()))return;
+        Plot a=membership.get(p.getUniqueId());ItemStack result=e.getRecipe().getResult();
+        if(a==null||a.kind!=Kind.SURVIVAL||!a.started||!List.of(Material.OAK_PLANKS,Material.STICK,Material.CRAFTING_TABLE,Material.FURNACE,Material.OAK_DOOR,Material.WOODEN_AXE,Material.WOODEN_PICKAXE,Material.STONE_AXE,Material.STONE_PICKAXE).contains(result.getType()))e.setCancelled(true);
+    }
+    @EventHandler public void itemSpawn(ItemSpawnEvent e){if(inWorld(e.getLocation()))e.setCancelled(true);}
+    @EventHandler public void nonPlayerInteraction(PlayerInteractEntityEvent e){if(inWorld(e.getPlayer().getLocation()))e.setCancelled(true);}
+    @EventHandler public void bucket(PlayerBucketEmptyEvent e){if(inWorld(e.getPlayer().getLocation()))e.setCancelled(true);}
+    @EventHandler public void bucketFill(PlayerBucketFillEvent e){if(inWorld(e.getPlayer().getLocation()))e.setCancelled(true);}
     @EventHandler public void drop(PlayerDropItemEvent e){if(active.contains(e.getPlayer().getUniqueId()))e.setCancelled(true);}
     @EventHandler public void pickup(EntityPickupItemEvent e){if(inWorld(e.getEntity().getLocation()))e.setCancelled(true);}
     @EventHandler public void spawn(CreatureSpawnEvent e){if(inWorld(e.getLocation()))e.setCancelled(true);}
