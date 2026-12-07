@@ -1,6 +1,10 @@
 package org.pawling.mathworld;
 import java.util.*;
 final class Rules {
+    // Half-open bounds give exactly 200 columns on each axis, including the fence.
+    static boolean inCampus(int x,int z,int cx,int cz){return (long)x-cx>=-100&&(long)x-cx<100&&(long)z-cz>=-100&&(long)z-cz<100;}
+    static int gateStart(int offset){return offset>=-50&&offset<=-47?-50:offset>=50&&offset<=53?50:Integer.MIN_VALUE;}
+    static double match(int actual,int target){return actual<=0||target<=0?0:(double)Math.min(actual,target)/Math.max(actual,target);}
     // Clockwise, starting at the top; deliberately non-sequential.
     static final int[] NUMBERS={12,5,9,1,8,3,11,6,2,10,4,7};
     record Hit(int number,int multiplier) { int points(){return number*multiplier;} }

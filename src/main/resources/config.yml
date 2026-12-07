@@ -1,9 +1,14 @@
-# Dedicated world: never point this at an existing survival world.
-world-name: mathworld_classroom
-# Initial build is batched; the world is reserved exclusively for MathWorld.
+# MathWorld builds a protected campus at the primary world's existing spawn.
+# Back up the world before first installation or migrating from the old dedicated world.
+# The generated campus anchor and built flag are written here automatically.
+# Do not change or delete campus.x/y/z/built on an established world.
 max-team-size: 4
 request-seconds: 30
 idle-seconds: 300
 dart-target: 61
 dart-turn-seconds: 30
+dart-lobby-seconds: 45
+# Default: all players, including operators, can only use /math spawn.
+# Set true only on servers where trusted operators need normal commands outside campus.
+allow-operator-commands-outside: false
 # Rewards are provisional achievement points only. No survival items are issued.
