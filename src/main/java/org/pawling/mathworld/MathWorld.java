@@ -3,6 +3,7 @@ package org.pawling.mathworld;
 import net.kyori.adventure.text.Component;
 import org.bukkit.*;
 import org.bukkit.block.Block;
+import org.bukkit.boss.*;
 import org.bukkit.block.Sign;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.Directional;
@@ -26,6 +27,10 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     enum Kind { GEOMETRY, FRACTIONS, SURVIVAL, DARTS }
     private int Y,cx,cz;
     private final Set<UUID> departing=new HashSet<>();
+    private final Map<UUID,List<BossBar>> huds=new HashMap<>();
+    private final Map<UUID,Map<Integer,Runnable>> menus=new HashMap<>();
+    private static final String CONTROLS="MathWorld Controls", SUPPLY_MENU="MathWorld Supplies";
+    private record Hud(String objective,String progress,String detail,double fraction){}
     static final List<Material> SUPPLIES=List.of(Material.STONE,Material.COBBLESTONE,Material.DIRT,Material.SANDSTONE,Material.BRICKS,Material.STONE_BRICKS,Material.OAK_PLANKS,Material.SPRUCE_PLANKS,Material.BIRCH_PLANKS,Material.OAK_LOG,Material.GLASS,Material.WHITE_WOOL,Material.RED_WOOL,Material.BLUE_WOOL,Material.GREEN_WOOL,Material.YELLOW_WOOL,Material.ORANGE_WOOL,Material.PURPLE_WOOL,Material.BLACK_WOOL,Material.PINK_WOOL,Material.LIME_WOOL,Material.CYAN_WOOL,Material.LIGHT_BLUE_WOOL,Material.GRAY_WOOL,Material.LIGHT_GRAY_WOOL,Material.BROWN_WOOL,Material.MAGENTA_WOOL);
     private World world;
     private InventoryVault vault;
@@ -50,6 +55,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         final Map<UUID,Integer> scores=new LinkedHashMap<>();
         UUID host,attempt,turn;long activity,deadline,lobbyUntil;int area,volume,numerator,denominator,woodRatio,throwsLeft,turnStart;
         boolean started,competitive,finished;
+        String lastHit="";
         Plot(int id,int x,int z,Kind kind){this.id=id;this.x=x;this.z=z;this.kind=kind;color=switch(kind){case GEOMETRY->Material.BLUE_WOOL;case FRACTIONS->Material.PURPLE_WOOL;case SURVIVAL->Material.GREEN_WOOL;case DARTS->Material.RED_WOOL;};}
         boolean contains(Location l){return l.getWorld()==world&&l.getBlockX()>=x-10&&l.getBlockX()<=x+10&&l.getBlockZ()>=z-14&&l.getBlockZ()<=z+14;}
         boolean entrance(Location l){return Math.abs(l.getBlockX()-x)<=1&&l.getBlockZ()==z+14&&Math.abs(l.getY()-(Y+1))<1.5;}
@@ -82,8 +88,10 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         }else{
             cx=getConfig().getInt("campus.x");cz=getConfig().getInt("campus.z");Y=getConfig().getInt("campus.y");
         }
-        world.setPVP(false);
-        world.setGameRule(GameRule.DO_MOB_SPAWNING,true);
+        world.setGameRule(GameRules.PVP,false);
+        world.setGameRule(GameRules.SPAWN_MOBS,true);
+        world.setGameRule(GameRules.SPAWN_MONSTERS,true);
+        world.setGameRule(GameRules.RESPAWN_RADIUS,0);
         getServer().getPluginManager().registerEvents(this,this);Objects.requireNonNull(getCommand("math")).setExecutor(this);
         int id=0;for(int z:new int[]{-48,48})for(int x:new int[]{-75,-25,25,75})plots.add(new Plot(++id,cx+x,cz+z,Kind.values()[(id-1)%4]));
         generate();getServer().getScheduler().runTaskTimer(this,this::tick,20,20);
@@ -116,16 +124,16 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
             int y=surface(gx,gz);
             // A level four-wide threshold and a short approach on both sides.
             for(int d=-1;d<=1;d++)pad(horizontal?x:x+d,horizontal?z+d:z,y,Material.STONE_BRICKS);
-            set(x,y+1,z,Material.OAK_FENCE_GATE);
+            world.getBlockAt(x,y+1,z).setType(Material.OAK_FENCE_GATE,true);
             Block b=world.getBlockAt(x,y+1,z);
-            if(b.getBlockData() instanceof org.bukkit.block.data.type.Gate g){g.setFacing(horizontal?BlockFace.NORTH:BlockFace.EAST);b.setBlockData(g,false);}
+            if(b.getBlockData() instanceof org.bukkit.block.data.type.Gate g){g.setFacing(horizontal?BlockFace.NORTH:BlockFace.EAST);b.setBlockData(g,true);}
         }else{
             int y=surface(x,z), high=y;
             for(int d:new int[]{-1,1}){
                 int nx=horizontal?x+d:x,nz=horizontal?z:z+d;
                 if(perimeter(nx,nz))high=Math.max(high,surface(nx,nz));
             }
-            for(int h=y+1;h<=Math.min(world.getMaxHeight()-1,high+1);h++)set(x,h,z,Material.OAK_FENCE);
+            for(int h=y+1;h<=Math.min(world.getMaxHeight()-1,high+1);h++)world.getBlockAt(x,h,z).setType(Material.OAK_FENCE,true);
         }
     }
     private void gate(Block b){
@@ -163,11 +171,20 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
             for(int x=cx-100;x<cx+100;x++){boundary.add(new int[]{x,cz-100});boundary.add(new int[]{x,cz+99});}
             for(int z=cz-99;z<cz+99;z++){boundary.add(new int[]{cx-100,z});boundary.add(new int[]{cx+99,z});}
         }
-        final int[] index={0},plotIndex={0};
+        // Accessible three-block-wide paths, leaving the rest of the landscape untouched.
+        List<int[]> paths=new ArrayList<>();
+        if(first){for(int z=cz-31;z<=cz+65;z++)for(int dx=-1;dx<=1;dx++)if(Math.abs(z-cz)>12)paths.add(new int[]{cx+dx,z});
+            for(int dz:new int[]{-31,65})for(int x=cx-75;x<=cx+75;x++)for(int k=-1;k<=1;k++)paths.add(new int[]{x,cz+dz+k});}
+        final int[] index={0},pathIndex={0},plotIndex={0};
         getServer().getScheduler().runTaskTimer(this,task->{
             if(index[0]<boundary.size()){
                 int limit=Math.min(boundary.size(),index[0]+64);
                 for(;index[0]<limit;index[0]++){int[] p=boundary.get(index[0]);fenceColumn(p[0],p[1]);}
+                return;
+            }
+            if(pathIndex[0]<paths.size()){
+                int limit=Math.min(paths.size(),pathIndex[0]+96);
+                for(;pathIndex[0]<limit;pathIndex[0]++){int[] p=paths.get(pathIndex[0]);pad(p[0],p[1],Y,Material.STONE_BRICKS);}
                 return;
             }
             if(plotIndex[0]<plots.size()){
@@ -219,6 +236,8 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
             }
             for(int dx=-4;dx<=4;dx++)set(a.x+dx,Y,a.z+8,Material.YELLOW_WOOL);
         }
+        set(a.x+8,Y+1,a.z+10,a.color);set(a.x+8,Y+2,a.z+10,a.color);
+        button(a.x+8,Y+2,a.z+11);sign(a.x+9,Y+1,a.z+11,"CONTROLS","Right click",BlockFace.SOUTH);
         a.changes.clear();a.built.clear();a.harvested.clear();
     }
     private boolean inWorld(Location l){return l!=null&&l.getWorld()==world;}
@@ -226,7 +245,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     private Plot plot(Location l){for(Plot a:plots)if(a.contains(l))return a;return null;}
     private Rules.Cell cell(Block b){return new Rules.Cell(b.getX(),b.getY(),b.getZ());}
     private Block block(Rules.Cell c){return world.getBlockAt(c.x(),c.y(),c.z());}
-    private void msg(Player p,String s){p.sendMessage("§a[MathWorld] §f"+s);}
+    private void msg(Player p,String s){p.sendActionBar(Component.text(s));}
     private void team(Plot a,String s){for(UUID id:a.members){Player p=Bukkit.getPlayer(id);if(p!=null)msg(p,s);}}
     private boolean teleport(Player p,Location l){transit.add(p.getUniqueId());try{return p.teleport(l);}finally{transit.remove(p.getUniqueId());}}
     private boolean enterZone(Player p){
@@ -236,7 +255,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     }
     private boolean exitZone(Player p){
         UUID id=p.getUniqueId();departing.add(id);
-        try{leavePlot(p);if(vault.has(p))vault.restore(p);active.remove(id);return true;}
+        try{leavePlot(p);if(vault.has(p))vault.restore(p);active.remove(id);clearHud(p);menus.remove(id);return true;}
         catch(Exception e){getLogger().severe("Recovery required for "+id+": "+e);p.kickPlayer("MathWorld inventory recovery required. Rejoin with MathWorld enabled.");return false;}
         finally{departing.remove(id);}
     }
@@ -258,19 +277,19 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         a.host=p.getUniqueId();a.attempt=UUID.randomUUID();a.members.add(a.host);membership.put(a.host,a);a.activity=System.currentTimeMillis();a.finished=false;
         int w=3+random.nextInt(4),l=3+random.nextInt(4),h=2+random.nextInt(4);a.area=w*l;a.volume=a.area*h;
         int[][] fractions={{1,2},{1,3},{3,4},{3,8},{5,6},{7,12}};int[] f=fractions[random.nextInt(fractions.length)];a.numerator=f[0];a.denominator=f[1];a.woodRatio=2+random.nextInt(2);
-        a.started=a.kind==Kind.GEOMETRY||a.kind==Kind.FRACTIONS;
-        msg(p,"You host plot "+a.id+". "+a.task());msg(p,"Ring the doorbell to request access. Host: /math accept <name>, /math deny <name>.");
-        if(a.kind==Kind.SURVIVAL)msg(p,"Invite teammates, then /math start. Each player gets 40 blocks of travel; no shed supplies inside.");
-        if(a.kind==Kind.DARTS)msg(p,"/math practice or /math compete (10-second lobby). Stand behind yellow line.");
+        a.started=a.kind==Kind.GEOMETRY||a.kind==Kind.FRACTIONS;a.lastHit="";
+        p.sendTitle("§a"+a.kind.name(),"§fRight-click the CONTROLS button",5,50,10);
+        if(a.kind==Kind.FRACTIONS)p.getInventory().addItem(new ItemStack(Material.BLUE_WOOL,64));
+        if(a.kind==Kind.GEOMETRY)p.getInventory().addItem(new ItemStack(Material.STONE,64));
     }
     private void ring(Player p,Plot a){
-        if(!active.contains(p.getUniqueId())||membership.containsKey(p.getUniqueId()))return;
+        if(!ready||!active.contains(p.getUniqueId())||membership.containsKey(p.getUniqueId()))return;
         if(a.host==null){if(teleport(p,a.inside()))startPlot(p,a);return;}
         if(a.finished||(a.kind==Kind.SURVIVAL&&a.started)||(a.kind==Kind.DARTS&&a.started)){msg(p,"This round is already underway.");return;}
         long now=System.currentTimeMillis();Request old=a.requests.get(p.getUniqueId());
         if(old!=null&&old.expires()>now){msg(p,"Request already pending.");return;}
         a.requests.put(p.getUniqueId(),new Request(p.getUniqueId(),now+1000L*getConfig().getInt("request-seconds",30)));
-        Player host=Bukkit.getPlayer(a.host);if(host!=null)msg(host,p.getName()+" wants to join plot "+a.id+". /math accept "+p.getName()+" or /math deny "+p.getName());
+        Player host=Bukkit.getPlayer(a.host);if(host!=null)msg(host,p.getName()+" wants to join. Open CONTROLS to approve.");
         msg(p,"Doorbell sent.");
     }
     private void accept(Player host,String name,boolean yes){
@@ -327,6 +346,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         if(hub(e.getTo())){
             Plot a=plot(e.getTo());if(a!=null&&membership.get(id)!=a){e.setCancelled(true);return;}
             if(!active.contains(id)&&!enterZone(p)){e.setCancelled(true);return;}
+            if(membership.containsKey(id)&&membership.get(id)!=a){departing.add(id);try{leavePlot(p);}finally{departing.remove(id);}}
         }else if(active.contains(id)&&!exitZone(p))e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void place(BlockPlaceEvent e){
@@ -353,10 +373,13 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         for(Plot a:plots)if(b.getX()==a.x+2&&b.getY()==Y+2&&b.getZ()==a.z+17){e.setCancelled(true);ring(p,a);return;}
         if(b.getX()==cx+12&&b.getY()==Y+2&&b.getZ()==cz+5){e.setCancelled(true);supplies(p);return;}
         Plot a=membership.get(p.getUniqueId());
+        if(a!=null&&b.getX()==a.x+8&&b.getY()==Y+2&&b.getZ()==a.z+11){e.setCancelled(true);controls(p,a);return;}
         if(a!=null&&a.kind==Kind.SURVIVAL&&a.started&&a.editable(b)){
             if(b.getType()==Material.CRAFTING_TABLE||b.getType()==Material.OAK_DOOR)return;
             if(!a.built.contains(cell(b))&&(b.getType()==Material.OAK_LOG||b.getType()==Material.COBBLESTONE)){
                 e.setCancelled(true);
+                Material tool=p.getInventory().getItemInMainHand().getType();
+                if(b.getType()==Material.OAK_LOG&&!tool.name().endsWith("_AXE")||b.getType()==Material.COBBLESTONE&&!tool.name().endsWith("_PICKAXE")){msg(p,"Use your axe on logs or pickaxe on stone (right-click).");return;}
                 if(a.harvested.contains(cell(b))){msg(p,"Resource already collected.");return;}
                 if(p.getInventory().addItem(new ItemStack(b.getType())).isEmpty()){a.harvested.add(cell(b));a.activity=System.currentTimeMillis();msg(p,"Collected "+b.getType().name().toLowerCase(Locale.ROOT).replace('_',' '));}
                 else msg(p,"Inventory full.");
@@ -365,22 +388,77 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         }
         if(b.getType().isInteractable()){e.setCancelled(true);}
     }
+    private void menuItem(Inventory inv,Map<Integer,Runnable> actions,int slot,Material icon,String name,String description,Runnable action){
+        ItemStack stack=new ItemStack(icon);var meta=stack.getItemMeta();meta.setDisplayName(name);meta.setLore(List.of(description));stack.setItemMeta(meta);inv.setItem(slot,stack);actions.put(slot,action);
+    }
+    private void controls(Player p,Plot a){
+        if(membership.get(p.getUniqueId())!=a)return;
+        Inventory inv=Bukkit.createInventory(null,54,CONTROLS);Map<Integer,Runnable> actions=new HashMap<>();
+        boolean host=p.getUniqueId().equals(a.host);
+        menuItem(inv,actions,0,Material.BOOK,"§bChallenge rules",a.task(),()->{p.sendTitle("§b"+a.kind.name(),"§f"+a.task(),5,70,10);controls(p,a);});
+        menuItem(inv,actions,8,Material.REDSTONE,"§cLeave challenge","Return to the campus; a host leaving resets the round.",()->leavePlot(p));
+        if(a.kind==Kind.GEOMETRY||a.kind==Kind.FRACTIONS)menuItem(inv,actions,2,Material.CHEST,"§eBuilding supplies","Choose temporary classroom blocks.",()->supplies(p));
+        if(host&&a.started&&a.kind!=Kind.DARTS){
+            menuItem(inv,actions,4,Material.EMERALD,"§aSubmit solution","Check the current construction against the objective.",()->submit(p,a));
+            menuItem(inv,actions,6,Material.ARROW,"§eUndo last placement","Remove one placed block through the menu; refund it.",()->undo(p,a));
+        }
+        if(host&&!a.started&&a.kind==Kind.SURVIVAL)menuItem(inv,actions,4,Material.EMERALD,"§aStart survival","Right-click local resources with tools; travel costs hunger.",()->survival(a));
+        if(host&&!a.started&&a.kind==Kind.DARTS){
+            menuItem(inv,actions,3,Material.BOW,"§aSolo practice","Reach exactly zero with three shots per turn.",()->beginDarts(a,false));
+            menuItem(inv,actions,5,Material.ARROW,"§6Two-player match","Open a 10-second lobby or start with an accepted guest.",()->compete(p,a));
+        }
+        if(host){
+            int slot=9;
+            for(Request req:new ArrayList<>(a.requests.values())){
+                if(slot>43)break;Player guest=Bukkit.getPlayer(req.player());if(guest==null||req.expires()<System.currentTimeMillis())continue;
+                String name=guest.getName();menuItem(inv,actions,slot++,Material.LIME_WOOL,"§aAccept "+name,"Let this player join.",()->accept(p,name,true));
+                menuItem(inv,actions,slot++,Material.RED_WOOL,"§cDecline "+name,"Reject this request.",()->accept(p,name,false));
+            }
+            menuItem(inv,actions,49,Material.PAPER,"§bRefresh requests","View new doorbell requests.",()->controls(p,a));
+        }
+        p.closeInventory();menus.put(p.getUniqueId(),actions);p.openInventory(inv);
+    }
+    private void compete(Player p,Plot a){
+        if(a.started||!p.getUniqueId().equals(a.host))return;
+        if(a.members.size()==2){beginDarts(a,true);return;}
+        a.lobbyUntil=System.currentTimeMillis()+10000;
+        for(UUID u:active){Player q=Bukkit.getPlayer(u);if(q!=null)msg(q,p.getName()+" opened Darts plot "+a.id+". Ring its doorbell!");}
+    }
+    private void undo(Player p,Plot a){
+        if(membership.get(p.getUniqueId())!=a||!p.getUniqueId().equals(a.host)||!a.started||a.finished||a.built.isEmpty())return;
+        Rules.Cell last=null;for(Rules.Cell c:a.built)last=c;
+        Block b=block(last);Material m=b.getType();List<Rules.Cell> remove=new ArrayList<>();remove.add(last);
+        if(b.getBlockData() instanceof Door door){
+            Rules.Cell other=cell(b.getRelative(door.getHalf()==org.bukkit.block.data.Bisected.Half.TOP?BlockFace.DOWN:BlockFace.UP));
+            if(a.built.contains(other))remove.add(other);
+        }
+        if(!m.isAir()&&!p.getInventory().addItem(new ItemStack(m)).isEmpty()){msg(p,"Inventory full; make room before undo.");return;}
+        for(Rules.Cell c:remove){Material original=a.changes.remove(c);if(original!=null)block(c).setType(original,false);a.built.remove(c);}
+        a.activity=System.currentTimeMillis();msg(p,"Last placement undone.");
+    }
     private void supplies(Player p){
         Plot a=membership.get(p.getUniqueId());if(!active.contains(p.getUniqueId())||a!=null&&(a.kind==Kind.SURVIVAL||a.kind==Kind.DARTS)){msg(p,"Supplies are only available in the hub and building plots.");return;}
-        Inventory inv=Bukkit.createInventory(null,36,"MathWorld Supplies");for(Material m:SUPPLIES)inv.addItem(new ItemStack(m,64));p.openInventory(inv);
+        Inventory inv=Bukkit.createInventory(null,36,SUPPLY_MENU);for(Material m:SUPPLIES)inv.addItem(new ItemStack(m,64));p.openInventory(inv);
     }
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void inventoryOpen(InventoryOpenEvent e){
         if(!(e.getPlayer() instanceof Player p)||!active.contains(p.getUniqueId()))return;
-        if(e.getView().getTitle().equals("MathWorld Supplies"))return;
+        if(e.getView().getTitle().equals(SUPPLY_MENU)||e.getView().getTitle().equals(CONTROLS))return;
         var t=e.getInventory().getType();Plot a=membership.get(p.getUniqueId());
         if(t!=InventoryType.CRAFTING&&t!=InventoryType.PLAYER&&!(t==InventoryType.WORKBENCH&&a!=null&&a.kind==Kind.SURVIVAL&&a.started))e.setCancelled(true);
     }
     @EventHandler(priority=EventPriority.HIGHEST) public void click(InventoryClickEvent e){
         if(!(e.getWhoClicked() instanceof Player p)||!active.contains(p.getUniqueId()))return;
-        if(e.getView().getTitle().equals("MathWorld Supplies")){e.setCancelled(true);if(e.getRawSlot()>=0&&e.getRawSlot()<e.getView().getTopInventory().getSize()&&e.getCurrentItem()!=null&&SUPPLIES.contains(e.getCurrentItem().getType()))p.getInventory().addItem(e.getCurrentItem().clone());}
+        if(e.getView().getTitle().equals(CONTROLS)){
+            e.setCancelled(true);Map<Integer,Runnable> actions=menus.get(p.getUniqueId());
+            if(actions!=null&&e.getRawSlot()>=0&&e.getRawSlot()<e.getView().getTopInventory().getSize()){
+                Runnable action=actions.get(e.getRawSlot());if(action!=null){Plot selected=membership.get(p.getUniqueId());getServer().getScheduler().runTask(this,()->{if(p.isOnline()&&selected!=null&&membership.get(p.getUniqueId())==selected){p.closeInventory();action.run();}});}
+            }return;
+        }
+        if(e.getView().getTitle().equals(SUPPLY_MENU)){e.setCancelled(true);if(e.getRawSlot()>=0&&e.getRawSlot()<e.getView().getTopInventory().getSize()&&e.getCurrentItem()!=null&&SUPPLIES.contains(e.getCurrentItem().getType()))p.getInventory().addItem(e.getCurrentItem().clone());}
         else if(e.getClick()==ClickType.DROP||e.getClick()==ClickType.CONTROL_DROP||e.getClick()==ClickType.CREATIVE)e.setCancelled(true);
     }
-    @EventHandler public void drag(InventoryDragEvent e){if(e.getView().getTitle().equals("MathWorld Supplies"))e.setCancelled(true);}
+    @EventHandler public void drag(InventoryDragEvent e){if(e.getView().getTitle().equals(SUPPLY_MENU)||e.getView().getTitle().equals(CONTROLS))e.setCancelled(true);}
+    @EventHandler public void closeMenu(InventoryCloseEvent e){if(e.getView().getTitle().equals(CONTROLS))menus.remove(e.getPlayer().getUniqueId());}
     @EventHandler(priority=EventPriority.HIGHEST,ignoreCancelled=true) public void craft(CraftItemEvent e){
         if(!(e.getWhoClicked() instanceof Player p)||!active.contains(p.getUniqueId()))return;
         Plot a=membership.get(p.getUniqueId());ItemStack result=e.getRecipe().getResult();
@@ -408,6 +486,10 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     @EventHandler public void piston(BlockPistonExtendEvent e){if(hub(e.getBlock().getLocation())||e.getBlocks().stream().anyMatch(b->hub(b.getLocation())||hub(b.getRelative(e.getDirection()).getLocation())))e.setCancelled(true);}
     @EventHandler public void retract(BlockPistonRetractEvent e){if(hub(e.getBlock().getLocation())||e.getBlocks().stream().anyMatch(b->hub(b.getLocation())||hub(b.getRelative(e.getDirection().getOppositeFace()).getLocation())))e.setCancelled(true);}
     @EventHandler public void falling(EntityChangeBlockEvent e){if(hub(e.getBlock().getLocation()))e.setCancelled(true);}
+    @EventHandler public void fade(BlockFadeEvent e){if(hub(e.getBlock().getLocation()))e.setCancelled(true);}
+    @EventHandler public void spread(BlockSpreadEvent e){if(hub(e.getBlock().getLocation()))e.setCancelled(true);}
+    @EventHandler public void grow(BlockGrowEvent e){if(hub(e.getBlock().getLocation()))e.setCancelled(true);}
+    @EventHandler public void dispense(BlockDispenseEvent e){if(hub(e.getBlock().getLocation()))e.setCancelled(true);}
     @EventHandler public void command(PlayerCommandPreprocessEvent e){
         if(e.getMessage().trim().equalsIgnoreCase("/math spawn"))return;
         if(!e.getPlayer().isOp()||active.contains(e.getPlayer().getUniqueId())){e.setCancelled(true);msg(e.getPlayer(),"Only /math spawn is available.");}
@@ -419,7 +501,7 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         Map<UUID,Integer> before=new HashMap<>();
         for(UUID id:winners){before.put(id,points(id));ledger.set("players."+id,points(id)+amount);}
         ledger.set(key,true);
-        try{InventoryVault.write(ledger,pointsFile);a.finished=true;team(a,"Completed! +"+amount+" provisional achievement points for eligible players.");}
+        try{InventoryVault.write(ledger,pointsFile);a.finished=true;for(UUID id:a.members){Player p=Bukkit.getPlayer(id);if(p!=null)p.sendTitle("§aCHALLENGE COMPLETE",winners.contains(id)?"§e+"+amount+" achievement points":"§fRound complete",5,65,15);}}
         catch(IOException ex){ledger.set(key,null);before.forEach((id,n)->ledger.set("players."+id,n));team(a,"Could not save reward; try submitting again.");getLogger().warning(ex.toString());}
     }
     private void submit(Player p,Plot a){
@@ -475,8 +557,8 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
     }
     private void beginDarts(Plot a,boolean competitive){
         if(a.started||a.host==null)return;
-        if(competitive&&a.members.size()!=2){a.lobbyUntil=0;team(a,"No opponent joined. /math practice or /math compete again.");return;}
-        if(!competitive&&a.members.size()!=1){team(a,"Practice is solo; use /math compete with your guest.");return;}
+        if(competitive&&a.members.size()!=2){a.lobbyUntil=0;team(a,"No opponent joined. Open CONTROLS to retry or play solo.");return;}
+        if(!competitive&&a.members.size()!=1){team(a,"Practice is solo; select two-player match with your guest.");return;}
         a.started=true;a.competitive=competitive;a.lobbyUntil=0;a.requests.clear();a.scores.clear();
         int target=Math.max(1,getConfig().getInt("dart-target",61));
         for(UUID id:a.members){a.scores.put(id,target);Player p=Bukkit.getPlayer(id);if(p!=null){p.closeInventory();p.getInventory().clear();p.getInventory().addItem(new ItemStack(Material.BOW));teleport(p,new Location(world,a.x+.5,Y+1,a.z+9.5,180,0));}}
@@ -504,25 +586,96 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
         shots.remove(s.player());s.arrow().remove();Plot a=s.plot();
         if(!a.started||a.finished||!s.player().equals(a.turn))return;
         int rem=a.scores.get(a.turn),points=hit.points();int after=Rules.scoreAfter(rem,a.turnStart,points);a.scores.put(a.turn,after);
-        team(a,(points==0?"Miss":hit.number()+" × "+hit.multiplier()+" = "+points)+" | "+rem+" − "+points+" | Remaining: "+after);
+        a.lastHit=points>rem?"Bust! Score restored to "+after:points==0?"Miss: 0 points":hit.number()+" x "+hit.multiplier()+" = "+points+" | "+rem+" - "+points+" = "+after;
+        team(a,a.lastHit);
         if(points>rem){team(a,"Bust! Turn score restored.");nextTurn(a,true);return;}
         if(after==0){award(a,List.of(a.turn),a.competitive?15:5);if(a.finished)end(a,"Exact target reached!");else nextTurn(a,false);return;}
         if(--a.throwsLeft<=0)nextTurn(a,true);
+    }
+    private static double match(int actual,int target){
+        return actual<=0||target<=0?0:(double)Math.min(actual,target)/Math.max(actual,target);
+    }
+    private Hud buildingHud(Plot a){
+        if(a.kind==Kind.FRACTIONS){
+            int n=0;for(int x=-4;x<=3;x++)for(int z=-3;z<=2;z++)if(world.getBlockAt(a.x+x,Y+1,a.z+z).getType()==Material.BLUE_WOOL)n++;
+            int target=48*a.numerator/a.denominator;String delta=n==target?"Exact! Submit":n<target?"Add "+(target-n)+" blue blocks":"Undo "+(n-target)+" blue blocks";
+            return new Hud("FRACTIONS | Fill "+a.numerator+"/"+a.denominator+" of the 48 cells","Blue cells: "+n+"/"+target+" | "+n+"/48",delta+" | CONTROLS to submit / undo",match(n,target));
+        }
+        if(a.built.isEmpty())return new Hud("GEOMETRY | Base "+a.area+" | Volume "+a.volume,"Base 0/"+a.area+" | Blocks 0/"+a.volume,"Build a solid prism on the floor; CONTROLS to submit",0);
+        Set<Rules.Cell> cells=new HashSet<>(a.built);cells.removeIf(c->!SUPPLIES.contains(block(c).getType()));
+        if(cells.isEmpty())return new Hud(a.task(),"No placed blocks","Build on the marked floor",0);
+        int x0=cells.stream().mapToInt(Rules.Cell::x).min().orElseThrow(),x1=cells.stream().mapToInt(Rules.Cell::x).max().orElseThrow();
+        int z0=cells.stream().mapToInt(Rules.Cell::z).min().orElseThrow(),z1=cells.stream().mapToInt(Rules.Cell::z).max().orElseThrow();
+        int y0=cells.stream().mapToInt(Rules.Cell::y).min().orElseThrow(),y1=cells.stream().mapToInt(Rules.Cell::y).max().orElseThrow();
+        int base=(x1-x0+1)*(z1-z0+1),volume=base*(y1-y0+1),missing=volume-cells.size();
+        boolean valid=y0==Y+1&&base==a.area&&volume==a.volume&&missing==0&&Rules.connected(cells);
+        String detail=valid?"Exact solid prism! CONTROLS to submit":y0!=Y+1?"Build from the floor":missing>0?"Fill "+missing+" gaps in bounding prism":"Adjust base or height to match targets";
+        return new Hud("GEOMETRY | Base "+a.area+" | Volume "+a.volume,"Base "+base+"/"+a.area+" | Blocks "+cells.size()+"/"+a.volume,detail,Math.min(match(base,a.area),Math.min(match(cells.size(),a.volume),(double)cells.size()/volume)));
+    }
+    private Hud shelterHud(Plot a){
+        if(!a.started)return new Hud("SURVIVAL | Build a shelter with "+a.woodRatio+"/4 wood","Host: invite team, then select START in CONTROLS","40 blocks travel per player; right-click resources with tools",0);
+        Set<Rules.Cell> shell=new HashSet<>(a.built);shell.removeIf(c->{Material m=block(c).getType();return m.isAir()||m==Material.CRAFTING_TABLE||m==Material.FURNACE;});
+        if(shell.isEmpty())return new Hud("SURVIVAL | Wood >= "+a.woodRatio+"/4 of shell","Shell 0 blocks | Wood 0%","Click logs / stone with tools; build floor, walls, roof",0);
+        int x0=shell.stream().mapToInt(Rules.Cell::x).min().orElseThrow(),x1=shell.stream().mapToInt(Rules.Cell::x).max().orElseThrow();
+        int z0=shell.stream().mapToInt(Rules.Cell::z).min().orElseThrow(),z1=shell.stream().mapToInt(Rules.Cell::z).max().orElseThrow();
+        int y0=shell.stream().mapToInt(Rules.Cell::y).min().orElseThrow(),y1=shell.stream().mapToInt(Rules.Cell::y).max().orElseThrow();
+        int width=Math.max(3,x1-x0+1),length=Math.max(3,z1-z0+1),height=Math.max(4,y1-y0+1);
+        int need=width*length*height-(width-2)*(length-2)*(height-2),placed=0,w=0,doors=0;
+        boolean table=false,furnace=false;
+        for(Rules.Cell c:a.built){
+            Block b=block(c);Material m=b.getType();
+            boolean edge=c.x()==x0||c.x()==x0+width-1||c.z()==z0||c.z()==z0+length-1||c.y()==y0||c.y()==y0+height-1;
+            if(edge&&shell.contains(c)){placed++;if(wood(m))w++;if(b.getBlockData() instanceof Door d&&!d.isOpen()&&d.getHalf()==org.bukkit.block.data.Bisected.Half.BOTTOM)doors++;}
+            if(!edge&&m==Material.CRAFTING_TABLE)table=true;if(!edge&&m==Material.FURNACE)furnace=true;
+        }
+        int percent=placed==0?0:100*w/placed;
+        String detail=shelter(a)?"Shelter valid! CONTROLS to submit":"Door "+(doors==1?"OK":"NO")+" | Table "+(table?"OK":"NO")+" | Furnace "+(furnace?"OK":"NO");
+        double completion=Math.min((double)placed/need,Math.min(1,(double)percent/(25*a.woodRatio)));
+        return new Hud("SURVIVAL | Wood >= "+(25*a.woodRatio)+"% of shell","Shell "+placed+"/"+need+" | Wood "+percent+"%/"+(25*a.woodRatio)+"%",detail,completion);
+    }
+    private Hud dartHud(Plot a,UUID id,long now){
+        int target=Math.max(1,getConfig().getInt("dart-target",61));
+        if(!a.started)return new Hud("DARTS | Reach exactly zero from "+target,"Host: select solo or two-player in CONTROLS",a.lobbyUntil>now?"Lobby open: "+((a.lobbyUntil-now+999)/1000)+"s | Ring doorbell":"Three shots per turn | 1x inner, 2x outer",0);
+        int rem=a.scores.getOrDefault(id,target);
+        String opponent=a.competitive?" | Opponent "+a.scores.entrySet().stream().filter(e->!e.getKey().equals(id)).map(Map.Entry::getValue).findFirst().orElse(target):"";
+        return new Hud("DARTS | Reach 0 exactly; overshoot resets turn","Remaining "+rem+"/"+target+opponent+" | "+(id.equals(a.turn)?"YOUR TURN":"Wait")+" | "+a.throwsLeft+" shots", (a.lastHit.isEmpty()?"Behind yellow line; aim at 1x / 2x":a.lastHit)+" | "+Math.max(0,(a.deadline-now+999)/1000)+"s",1-(double)rem/target);
+    }
+    private void clearHud(Player p){List<BossBar> bars=huds.remove(p.getUniqueId());if(bars!=null)bars.forEach(BossBar::removeAll);}
+    private void showHud(Player p,Hud h){
+        List<BossBar> bars=huds.computeIfAbsent(p.getUniqueId(),id->{
+            List<BossBar> out=List.of(Bukkit.createBossBar("",BarColor.BLUE,BarStyle.SOLID),Bukkit.createBossBar("",BarColor.GREEN,BarStyle.SEGMENTED_10),Bukkit.createBossBar("",BarColor.YELLOW,BarStyle.SOLID));
+            out.forEach(b->b.addPlayer(p));return out;
+        });
+        String[] lines={h.objective(),h.progress(),h.detail()};
+        for(int i=0;i<3;i++){
+            BossBar b=bars.get(i);if(!b.getTitle().equals(lines[i]))b.setTitle(lines[i]);
+            double v=i==1?Math.max(0,Math.min(1,h.fraction())):1;if(b.getProgress()!=v)b.setProgress(v);
+        }
     }
     private void tick(){
         // Fallback for entities loaded from disk or moved by other plugins.
         for(LivingEntity entity:world.getLivingEntities())if(entity instanceof Mob&&hub(entity.getLocation()))entity.remove();
         long now=System.currentTimeMillis();
-        for(Shot s:new ArrayList<>(shots.values()))if(now-s.launched()>5000||!s.arrow().isValid()||!s.plot().contains(s.arrow().getLocation()))resolve(s,new Rules.Hit(0,0));
+        for(Shot shot:new ArrayList<>(shots.values()))if(now-shot.launched()>5000||!shot.arrow().isValid()||!shot.plot().contains(shot.arrow().getLocation()))resolve(shot,new Rules.Hit(0,0));
         for(Plot a:plots){if(a.host==null)continue;a.requests.values().removeIf(r->r.expires()<now);
             if(now-a.activity>1000L*Math.max(60,getConfig().getInt("idle-seconds",300))){end(a,"Idle timeout.");continue;}
             if(a.kind==Kind.DARTS&&a.lobbyUntil>0&&now>=a.lobbyUntil)beginDarts(a,true);
-            if(a.kind==Kind.DARTS&&a.started&&!a.finished&&now>=a.deadline){Shot s=shots.remove(a.turn);if(s!=null)s.arrow().remove();team(a,"Turn timed out.");nextTurn(a,true);}
-            for(UUID id:a.members){Player p=Bukkit.getPlayer(id);if(p==null)continue;String status=a.task();
-                if(a.kind==Kind.SURVIVAL&&a.started)status+=" | Hunger "+p.getFoodLevel()+"/20";
-                if(a.kind==Kind.DARTS&&a.started)status="Remaining "+a.scores.get(id)+" | "+(id.equals(a.turn)?"YOUR TURN ("+a.throwsLeft+")":"Opponent's turn");
-                p.sendActionBar(Component.text(status));}
+            if(a.kind==Kind.DARTS&&a.started&&!a.finished&&now>=a.deadline){Shot shot=shots.remove(a.turn);if(shot!=null)shot.arrow().remove();team(a,"Turn timed out.");nextTurn(a,true);}
+            Hud shared=switch(a.kind){case GEOMETRY,FRACTIONS->buildingHud(a);case SURVIVAL->shelterHud(a);case DARTS->null;};
+            for(UUID id:a.members){Player p=Bukkit.getPlayer(id);if(p==null)continue;
+                Hud h=a.kind==Kind.DARTS?dartHud(a,id,now):shared;
+                if(a.kind==Kind.SURVIVAL&&a.started)h=new Hud(h.objective()+" | Hunger "+p.getFoodLevel()+"/20",h.progress(),h.detail(),h.fraction());
+                if(id.equals(a.host)&&!a.requests.isEmpty())h=new Hud(h.objective(),h.progress(),h.detail()+" | "+a.requests.size()+" join requests: CONTROLS",h.fraction());
+                showHud(p,h);
+            }
         }
+        for(UUID id:new ArrayList<>(active)){
+            Player p=Bukkit.getPlayer(id);if(p==null)continue;
+            // Repair state if another plugin cancelled or changed a boundary movement.
+            if(!hub(p.getLocation())){exitZone(p);continue;}
+            if(!membership.containsKey(id))showHud(p,new Hud("MATH WORLD | Safe campus","Choose blue Geometry, purple Fractions, green Survival or red Darts","Supply shed by beacon | Points "+points(id)+" | Gates lead outside",1));
+        }
+        for(Player p:world.getPlayers())if(hub(p.getLocation())&&!active.contains(p.getUniqueId()))enterZone(p);
     }
     @Override public boolean onCommand(CommandSender sender,Command command,String label,String[] args){
         if(!(sender instanceof Player p)){sender.sendMessage("Use /math as a player.");return true;}
@@ -534,6 +687,6 @@ public final class MathWorld extends JavaPlugin implements Listener, CommandExec
             if(!teleport(p,lobby())&&!wasActive)exitZone(p);
             return true;
         }
-        msg(p,"Command not available in this challenge.");return true;
+        msg(p,"Only /math spawn is available.");return true;
     }
 }
